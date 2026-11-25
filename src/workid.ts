@@ -1,3 +1,4 @@
+import { SEED_RECALL_RULE } from "./launch-seed.ts"
 import {
   WORK_ID_RE,
   WorkIdStore,
@@ -163,20 +164,59 @@ export interface WorkIdSeedPromptInput {
   rosterLines?: readonly string[]
 }
 
-/** Mode-on successor seed prompt: ownership first, doc path, focus, roster. */
+/**
+ * Mode-on successor seed prompt: ownership first, doc path, recall rule,
+ * focus, roster. The recall rule sits before focus/roster and is never the
+ * section the 2048-char cap trims — focus and roster shrink instead.
+ */
 export function buildWorkIdSeedPrompt(input: WorkIdSeedPromptInput): string {
-  const sections = [
+  const head = [
     `You own workid ${workIdRef(input.workId, input.generation)} — peers address you by that id.`,
     `Continue from this handoff:\n${input.handoffPath}`,
-  ]
-  const focus = input.focus?.trim().slice(0, MAX_FOCUS_CHARS).trim()
-  if (focus) sections.push(`Next session focus:\n${focus}`)
-  const roster = input.rosterLines?.slice(0, MAX_ROSTER_LINES) ?? []
-  if (roster.length > 0) {
-    sections.push(`Live roster (active work in this directory):\n${roster.join("\n")}`)
+    SEED_RECALL_RULE,
+  ].join("\n\n")
+
+  const sections: string[] = []
+  let remaining = MAX_SEED_PROMPT_CHARS - head.length
+
+  const append = (section: string): void => {
+    const cost = section.length + (sections.length === 0 ? 0 : 2)
+    if (cost > remaining) return
+    sections.push(section)
+    remaining -= cost
   }
-  sections.push("Read the handoff, load any suggested skills, then continue the work.")
-  return sections.join("\n\n").slice(0, MAX_SEED_PROMPT_CHARS)
+
+  const focus = input.focus?.trim().slice(0, MAX_FOCUS_CHARS).trim()
+  if (focus) {
+    const label = "Next session focus:\n"
+    const room = remaining - (sections.length === 0 ? 0 : 2) - label.length
+    if (room > 0) {
+      const clipped = focus.slice(0, room).trim()
+      if (clipped) append(label + clipped)
+    }
+  }
+
+  const rosterLines = input.rosterLines?.slice(0, MAX_ROSTER_LINES) ?? []
+  if (rosterLines.length > 0) {
+    const label = "Live roster (active work in this directory):\n"
+    const room = remaining - (sections.length === 0 ? 0 : 2) - label.length
+    if (room > 0) {
+      const kept: string[] = []
+      let used = 0
+      for (const line of rosterLines) {
+        const cost = line.length + (kept.length === 0 ? 0 : 1)
+        if (used + cost > room) break
+        kept.push(line)
+        used += cost
+      }
+      if (kept.length > 0) append(label + kept.join("\n"))
+    }
+  }
+
+  append("Read the handoff, load any suggested skills, then continue the work.")
+
+  const tail = sections.join("\n\n")
+  return tail ? `${head}\n\n${tail}` : head
 }
 
 export interface WorkIdLaunchSeedInput {
@@ -186,10 +226,13 @@ export interface WorkIdLaunchSeedInput {
 
 /**
  * One-line successor seed for the `herdr agent start` argv. herdr rejects any
- * agent argument containing a newline (`invalid_agent_argument`), so the argv
- * seed must be a single line; the full handoff content lives in the handoff
- * document the seed points at.
+ * agent argument containing a newline (`invalid_agent_argument`), and double
+ * quotes complicate shell encoding, so the argv seed carries neither; the
+ * full handoff content lives in the handoff document the seed points at.
  */
 export function buildWorkIdLaunchSeed(input: WorkIdLaunchSeedInput): string {
-  return `You own workid ${input.workIdRef}. Read ${input.handoffPath} and continue from it.`
+  return [
+    `You own workid ${input.workIdRef}. Read ${input.handoffPath} and continue from it.`,
+    "If the handoff mentions open user threads or your context feels thin, run the session_query recall from its Recall block before starting work.",
+  ].join(" ")
 }

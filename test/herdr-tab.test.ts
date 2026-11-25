@@ -73,7 +73,11 @@ function makeTabHarness(options: { cwd: string; agentStatus?: string }) {
     },
     ui: {
       notify: (text: string) => notifications.push(text),
-      custom: async () => "Generated handoff body.",
+      custom: async () => ({
+        text: "Generated handoff body.",
+        stopReason: "stop",
+        conversationChars: 1_000,
+      }),
     },
   }
   const pi = {
@@ -200,6 +204,14 @@ test("tab backend: seed is the last positional arg after `--` in the start argv"
     !seed.includes("\n"),
     `launch seed must not contain a newline, got: ${JSON.stringify(seed)}`,
   )
+  assert.ok(
+    !seed.includes('"'),
+    `launch seed must not contain a double quote, got: ${JSON.stringify(seed)}`,
+  )
+  assert.ok(
+    seed.includes("run the session_query recall from its Recall block"),
+    `plain argv seed carries the E6 recall rule, got: ${JSON.stringify(seed)}`,
+  )
   assert.equal(agentPrompts(execs).length, 0, "no herdr agent prompt call")
 })
 
@@ -234,6 +246,10 @@ test("tab backend: work-id seed string is passed when a work-id plan commits", a
   assert.ok(
     seed.includes(handoffPathFrom(notifications)),
     "launch seed must point at the handoff document",
+  )
+  assert.ok(
+    seed.includes("run the session_query recall from its Recall block"),
+    `work-id argv seed carries the E6 recall rule, got: ${JSON.stringify(seed)}`,
   )
   assert.equal(agentPrompts(execs).length, 0, "no herdr agent prompt call")
 })

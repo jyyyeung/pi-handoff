@@ -39,7 +39,7 @@ import {
   workIdRef,
   type WorkIdPlan,
 } from "./workid.js"
-import { buildPlainLaunchSeed } from "./launch-seed.js"
+import { buildPlainLaunchSeed, SEED_RECALL_RULE } from "./launch-seed.js"
 
 export { resolveHandoffBackend } from "./backend.js"
 export type { HandoffBackend } from "./backend.js"
@@ -69,7 +69,10 @@ Follow the provided handoff skill instructions as the document policy.
 
 Requirements:
 - Base the handoff only on the supplied conversation and session metadata.
-- Tailor the document to the next session focus.
+- Tail preservation: the most recent exchanges are the most valuable material — open questions, late decisions, and in-flight work live there; never trade them away for brevity.
+- Tailoring the document to the next session focus means ordering and leading with what matters, never omitting content the successor needs.
+- Never point at "the transcript" for content the successor needs: the successor sees only this document.
+- Open user questions and late decisions MUST appear in the document (under OPEN USER THREADS / DECISIONS headings when your policy defines them).
 - Include concrete decisions, files, commands/checks, blockers, and next steps when relevant.
 - Include a "Suggested skills" section.
 - Reference existing artifacts by path or URL instead of duplicating their content.
@@ -186,16 +189,17 @@ export async function resolveHandoffBaseName(
   return result?.name ?? "handoff-session"
 }
 
+/** One-line plain seed for the `herdr agent start` argv — see src/launch-seed.ts. */
+export { buildPlainLaunchSeed, SEED_RECALL_RULE } from "./launch-seed.js"
+
 function buildNewSessionPrompt(handoffPath: string): string {
   return [
     "Continue from this handoff:",
     handoffPath,
     "Read the handoff, load any suggested skills, then continue the work.",
+    SEED_RECALL_RULE,
   ].join("\n\n")
 }
-
-/** One-line plain seed for the `herdr agent start` argv — see src/launch-seed.ts. */
-export { buildPlainLaunchSeed } from "./launch-seed.js"
 
 type HerdrTabCreateResponse = {
   result?: {
@@ -608,7 +612,23 @@ async function buildInflightRunsSection(
   return ["## In-flight subagent runs", "", body].join("\n")
 }
 
-function buildDocumentWithMetadata(options: {
+/**
+ * Mechanical recall floor (E3): the successor always gets a ready scoped
+ * `session_query` against the predecessor transcript plus a grep fallback,
+ * independent of what the generation produced.
+ */
+export function buildRecallBlock(parentSession: string | undefined): string {
+  const transcript = parentSession ?? "not available"
+  return [
+    "## Recall",
+    "",
+    `- Transcript: \`${transcript}\``,
+    "- Recall: run `session_query` on that file with question 'last user instructions, open questions, decisions reached, and research findings' (session_query serializes the full transcript — this one scoped question is the cheap path; open-ended re-reads are not).",
+    "- Fallback: `grep -n` the transcript for keywords if `session_query` is unavailable.",
+  ].join("\n")
+}
+
+export function buildDocumentWithMetadata(options: {
   generated: string
   focus: string
   handoffSkillPath: string
@@ -621,7 +641,6 @@ function buildDocumentWithMetadata(options: {
         "## Previous session",
         "",
         `- Session file: \`${options.parentSession}\``,
-        "- If details are missing, use `session_query` with that session file.",
         `- Handoff reason: ${options.reason}`,
       ].join("\n")
     : [
@@ -640,6 +659,8 @@ function buildDocumentWithMetadata(options: {
     "",
     previousSession,
     "",
+    buildRecallBlock(options.parentSession),
+    "",
     "## Handoff policy",
     "",
     "- Skill: `handoff`",
@@ -651,19 +672,72 @@ function buildDocumentWithMetadata(options: {
   ].join("\n")
 }
 
-async function generateHandoffDocument(options: {
-  ctx: ExtensionCommandContext
+export const LARGE_CONVERSATION_CHARS = 20_000
+export const DEGRADED_BODY_MIN_CHARS = 400
+const TAIL_WINDOW_MESSAGES = 40
+
+/**
+ * Policy-independent generation gate (E4): a body is degraded when it is
+ * empty, when the model did not end its own turn (length/error/toolUse/...),
+ * or when a large conversation produced a tiny body. Small conversations are
+ * exempt from the size floor — a short session legitimately yields a short
+ * handoff.
+ */
+export function isDegradedGeneration(
+  text: string | null,
+  stopReason: string,
+  conversationChars: number,
+): boolean {
+  if (text === null || text.trim() === "") return true
+  if (stopReason !== "stop" && stopReason !== "end_turn") return true
+  if (
+    conversationChars > LARGE_CONVERSATION_CHARS &&
+    text.trim().length < DEGRADED_BODY_MIN_CHARS
+  ) {
+    return true
+  }
+  return false
+}
+
+/**
+ * Mechanical fallback body (E4): written when both the full generation and
+ * the tail-window retry are degraded. It carries no synthesized claims —
+ * only the two moves a successor can make without them.
+ */
+export function buildFallbackBody(reason: string): string {
+  return [
+    "## GENERATION DEGRADED",
+    "",
+    `Generation failed (stop reason: ${reason}). Everything below this banner is a mechanical skeleton, not a synthesized handoff.`,
+    "",
+    "## Verify first",
+    "",
+    "- `git status` and `git log --oneline -10` in every repository this work touched — the repo paths are not recorded here, so check each one you know about.",
+    "- Check the task board and any CI/pipeline state the work relied on.",
+    "",
+    "## Next steps",
+    "",
+    "1. Run the recall query in the Recall block above on the predecessor transcript.",
+    "2. Re-derive the working state from the predecessor transcript.",
+  ].join("\n")
+}
+
+export interface GenerationOutcome {
+  /** Null only when the request was aborted. */
+  text: string | null
+  stopReason: string
+  conversationChars: number
+  error?: string
+}
+
+function buildGenerationUserMessage(options: {
   handoffSkill: HandoffSkill
-  messages: AgentMessage[]
   focus: string
   parentSession: string | undefined
-  signal?: AbortSignal
-}): Promise<string | null> {
-  const model = options.ctx.model
-  if (!model) throw new Error("No model selected")
-
-  const conversationText = serializeConversation(convertToLlm(options.messages))
-  const userMessage: Message = {
+  conversationText: string
+  tailWindow: boolean
+}): Message {
+  return {
     role: "user",
     content: [
       {
@@ -682,22 +756,59 @@ async function generateHandoffDocument(options: {
           "",
           options.focus,
           "",
+          ...(options.tailWindow
+            ? [
+                "Note: earlier history omitted; the predecessor transcript path is in the metadata above. Recover anything missing from it via the Recall block, not from this prompt.",
+                "",
+              ]
+            : []),
           "## Conversation History",
           "",
-          conversationText,
+          options.conversationText,
         ].join("\n"),
       },
     ],
     timestamp: Date.now(),
   }
+}
 
-  return completeText(
+async function generateHandoffDocument(options: {
+  ctx: ExtensionCommandContext
+  handoffSkill: HandoffSkill
+  messages: AgentMessage[]
+  focus: string
+  parentSession: string | undefined
+  /** Retry mode: serialize only the last ~40 messages, not the full conversation. */
+  tailWindow?: boolean
+  signal?: AbortSignal
+}): Promise<GenerationOutcome> {
+  const model = options.ctx.model
+  if (!model) throw new Error("No model selected")
+
+  const fullConversationText = serializeConversation(
+    convertToLlm(options.messages),
+  )
+  const conversationText = options.tailWindow
+    ? serializeConversation(
+        convertToLlm(options.messages.slice(-TAIL_WINDOW_MESSAGES)),
+      )
+    : fullConversationText
+  const userMessage = buildGenerationUserMessage({
+    handoffSkill: options.handoffSkill,
+    focus: options.focus,
+    parentSession: options.parentSession,
+    conversationText,
+    tailWindow: options.tailWindow === true,
+  })
+
+  const { text, stopReason } = await completeText(
     options.ctx,
     model,
     HANDOFF_SYSTEM_PROMPT,
     userMessage,
     options.signal,
   )
+  return { text, stopReason, conversationChars: fullConversationText.length }
 }
 
 const DEFAULT_HANDOFF_FOCUS = "continue the current work"
@@ -737,7 +848,7 @@ export async function runHandoff(
   }
 
   const parentSession = ctx.sessionManager.getSessionFile() ?? undefined
-  const generated = await ctx.ui.custom<string | null>(
+  const outcome = await ctx.ui.custom<GenerationOutcome | null>(
     (tui, theme, _kb, done) => {
       const model = ctx.model
       const modelLabel = model
@@ -750,34 +861,68 @@ export async function runHandoff(
       )
       loader.onAbort = () => done(null)
 
-      generateHandoffDocument({
-        ctx,
-        handoffSkill,
-        messages,
-        focus,
-        parentSession,
-        signal: loader.signal,
-      })
+      const generate = (tailWindow: boolean) =>
+        generateHandoffDocument({
+          ctx,
+          handoffSkill,
+          messages,
+          focus,
+          parentSession,
+          ...(tailWindow ? { tailWindow: true } : {}),
+          signal: loader.signal,
+        })
+
+      generate(false)
+        // One bounded retry on a tail window only (E4/H-9): re-billing the
+        // full serialized conversation under budget exhaustion is the exact
+        // failure mode being repaired, so the retry never sees it.
+        .then(async (first) => {
+          if (
+            first.text === null ||
+            !isDegradedGeneration(
+              first.text,
+              first.stopReason,
+              first.conversationChars,
+            )
+          ) {
+            return first
+          }
+          return generate(true)
+        })
         .then(done)
         .catch((error) => {
           console.error("Handoff generation failed:", error)
-          done(
-            `__ERROR__${error instanceof Error ? error.message : String(error)}`,
-          )
+          done({
+            text: null,
+            stopReason: "error",
+            conversationChars: 0,
+            error: error instanceof Error ? error.message : String(error),
+          })
         })
 
       return loader
     },
   )
 
-  if (generated === null) {
+  if (outcome === null) {
     ctx.ui.notify("Handoff session cancelled.", "warning")
     return
   }
-  if (generated.startsWith("__ERROR__")) {
-    ctx.ui.notify(generated.slice("__ERROR__".length), "error")
+  if (outcome.error) {
+    ctx.ui.notify(outcome.error, "error")
     return
   }
+  if (outcome.text === null) {
+    ctx.ui.notify("Handoff session cancelled.", "warning")
+    return
+  }
+  const generated = isDegradedGeneration(
+    outcome.text,
+    outcome.stopReason,
+    outcome.conversationChars,
+  )
+    ? buildFallbackBody(outcome.stopReason)
+    : outcome.text
 
   // Mode-on work-id plan (PI_WORKID_MODE). Unset mode keeps this block inert
   // and every downstream path byte-identical to the pre-workid behavior.

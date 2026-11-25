@@ -85,7 +85,11 @@ function makeHarness(options: { cwd: string; parentSessionFile?: string }) {
     },
     ui: {
       notify: () => {},
-      custom: async () => "Generated handoff body.",
+      custom: async () => ({
+        text: "Generated handoff body.",
+        stopReason: "stop",
+        conversationChars: 1_000,
+      }),
     },
     newSession: async (options: {
       setup?: (sessionManager: unknown) => Promise<void>
@@ -141,11 +145,23 @@ test("mode off (env unset): session name and prompt match pre-workid behavior", 
 
   assert.equal(recorded.sessionName, "[handoff] fix-the-checkout-guard")
   assert.ok(recorded.prompt, "no prompt recorded")
-  const [open, handoffPath, close] = recorded.prompt!.split("\n\n")
+  const [open, handoffPath, close, recallRule] = recorded.prompt!.split("\n\n")
   assert.equal(open, "Continue from this handoff:")
   assert.equal(close, "Read the handoff, load any suggested skills, then continue the work.")
+  assert.equal(
+    recallRule,
+    "If the handoff mentions open user threads or your context feels thin, run the session_query recall from its Recall block before starting work.",
+    "in-process seed carries the E6 recall rule",
+  )
   const document = await readFile(handoffPath, "utf8")
   assert.ok(document.startsWith("# Handoff: Fix the checkout guard"))
+  assert.ok(
+    document.includes("## Recall"),
+    "handoff document always carries the mechanical Recall block",
+  )
+  assert.ok(document.includes(join(cwd, "parent.jsonl")),
+    "Recall block points at the predecessor transcript",
+  )
 })
 
 test("mode on: inherits parent workId, retires with handoffDoc, claims successor", async (t) => {
@@ -205,7 +221,39 @@ test("mode on: inherits parent workId, retires with handoffDoc, claims successor
     ),
     "successor missing from roster",
   )
+  assert.ok(
+    recorded.prompt!.includes(
+      "run the session_query recall from its Recall block",
+    ),
+    "work-id seed prompt carries the E6 recall rule",
+  )
+  assert.ok(
+    recorded.prompt!.indexOf("session_query recall") <
+      recorded.prompt!.indexOf("Live roster"),
+    "recall rule precedes the roster so the 2048-char cap cannot cut it",
+  )
   assert.ok(recorded.prompt!.length <= MAX_SEED_PROMPT_CHARS)
+})
+
+test("buildWorkIdSeedPrompt: recall rule survives the 2048-char cap when focus and roster overflow", () => {
+  const recall = "run the session_query recall from its Recall block"
+  const oversized = buildWorkIdSeedPrompt({
+    handoffPath: "/tmp/doc.md",
+    workId: "fix-checkout-guard",
+    generation: 2,
+    focus: "x".repeat(5_000),
+    rosterLines: Array.from({ length: 30 }, (_, i) => `w${i}#g1 — ${"n".repeat(80)}`),
+  })
+  assert.ok(oversized.length <= MAX_SEED_PROMPT_CHARS)
+  assert.ok(oversized.includes(recall), "recall rule cut by the cap")
+  assert.ok(
+    oversized.indexOf(recall) < oversized.indexOf("Next session focus:"),
+    "recall rule precedes focus",
+  )
+  assert.ok(
+    oversized.indexOf(recall) < oversized.indexOf("Live roster"),
+    "recall rule precedes the roster",
+  )
 })
 
 test("mode on: registry claim failure falls back to derived naming, no crash", async (t) => {

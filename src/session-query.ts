@@ -122,7 +122,7 @@ export default function (pi: ExtensionAPI): void {
       }
 
       try {
-        const answer = await completeText(
+        const { text: answer } = await completeText(
           ctx,
           model,
           QUERY_SYSTEM_PROMPT,

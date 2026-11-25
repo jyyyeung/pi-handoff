@@ -7,6 +7,16 @@ version line at 0.1.0 because it publishes under a different name
 
 ## Unreleased
 
+### Changed
+
+- **Breaking (internal API):** `completeText` now returns `{ text, stopReason }` instead of `string | null`, so callers can see why a generation ended. `null` text still means aborted only.
+- `runHandoff` gates the generated body: an empty/whitespace body, a stop reason other than `stop`/`end_turn`, or a >20K-char conversation producing a <400-char body is treated as degraded. One bounded retry runs on a tail window (last ~40 messages plus a missing-context note) instead of re-billing the full serialized conversation; if the retry is still degraded, the document gets a mechanical fallback skeleton (`## GENERATION DEGRADED` banner with the stop reason, `## Verify first` placeholders, and a two-step `## Next steps` that only runs the recall query and re-derives from the predecessor transcript). This repairs the verified primary defect: an empty generation used to write a metadata-skeleton doc silently.
+
+### Added
+
+- `buildDocumentWithMetadata` always appends a mechanical `## Recall` block after `## Previous session`: the predecessor transcript path, a ready scoped `session_query` question (last user instructions, open questions, decisions reached, and research findings) with a full-transcript cost note, and a `grep -n` fallback when `session_query` is unavailable. The recall floor is LLM-independent.
+- All four successor seed builders (`buildNewSessionPrompt`, `buildPlainLaunchSeed`, `buildWorkIdSeedPrompt`, `buildWorkIdLaunchSeed`) tell the successor to run the handoff's Recall-block `session_query` when it mentions open user threads or context feels thin. Argv seeds stay single-line and double-quote-free; in the work-id seed prompt the recall rule precedes the roster and focus so the 2048-char cap trims those instead.
+- `HANDOFF_SYSTEM_PROMPT` gains tail-preservation rules: the most recent exchanges are the most valuable, tailoring means ordering never omission, never point at "the transcript" for content the successor needs, and open user questions and late decisions must appear.
 ### Fixed
 
 - Tab-backend work-id handoffs now launch the successor with a single-line seed (`You own workid <ref>. Read <handoff path> and continue from it.`); herdr rejects agent arguments containing newlines, so the previous multiline seed made every real work-id handoff fail the tab launch with `invalid_agent_argument` before the successor ever booted. The in-process path still receives the full multiline seed prompt.
