@@ -524,6 +524,13 @@ test("deriveWorkIdSlug: role openers, parentheticals, and lead verbs are dropped
   )
   assert.equal(
     deriveWorkIdSlug(
+      "You are the successor of agent SageFalcon in ~/projects/pi-setup-wiki (branch main, LOCAL repo, never push). Implement handoff work-id naming",
+    ),
+    "implement-handoff-work-id-naming",
+    "the `in <cwd>` tail of the opener is boilerplate too (pi-handoff's own seed form)",
+  )
+  assert.equal(
+    deriveWorkIdSlug(
       "You are the successor of session LoudOwl. Finish (urgent) the Checkout Guard",
     ),
     "checkout-guard",

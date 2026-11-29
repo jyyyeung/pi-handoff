@@ -58,7 +58,7 @@ const PARENTHETICAL_RE = /\([^)]*\)/gu
 
 // Role openers name the predecessor, not the work; stripped while one matches.
 const ROLE_OPENER_RES = [
-  /^\s*you are (?:the |a )?(?:successor|heir|continuation) of (?:agent |session )?[\w.-]+[\s,.;:]*/u,
+  /^\s*you are (?:the |a )?(?:successor|heir|continuation) of (?:agent |session )?[\w.-]+(?:\s+(?:in|of|for)\s+[\w./~-]+)?[\s,.;:]*/u,
   /^\s*[\w.-]+ successor (?:in|of|for) [\w./-]+[\s,.;:]*/u,
 ]
 const LEAD_VERB_RE =
