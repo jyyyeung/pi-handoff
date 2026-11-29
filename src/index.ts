@@ -62,6 +62,7 @@ const HANDOFF_TAB_CLOSE_DELAY_MS = 3_000
 export type HandoffReason = "budget" | "voluntary"
 
 const HANDOFF_REASON_ARG_RE = /^--reason=(budget|voluntary)(?:\s+|$)/
+export const HANDOFF_WORK_ID_ARG_RE = /^--work-id=(\S+)(?:\s+|$)/
 
 const HANDOFF_SYSTEM_PROMPT = `You are a context transfer assistant. Generate a handoff markdown document for a fresh coding agent.
 
@@ -819,11 +820,46 @@ function getHandoffFocus(text: string): string | undefined {
   return text.replace(HANDOFF_REQUEST_RE, " ").trim() || DEFAULT_HANDOFF_FOCUS
 }
 
+export interface ParsedHandoffArgs {
+  reason: HandoffReason
+  workId?: string
+  focus: string
+}
+
+/**
+ * Bridge command arguments: `--reason=<budget|voluntary>` and
+ * `--work-id=<id>` in either order, each only at the start of the remaining
+ * string; the rest is the focus (the default when empty).
+ */
+export function parseHandoffArgs(args: string): ParsedHandoffArgs {
+  let rest = args
+  let reason: HandoffReason = "voluntary"
+  let workId: string | undefined
+  for (;;) {
+    const reasonMatch = HANDOFF_REASON_ARG_RE.exec(rest)
+    if (reasonMatch) {
+      reason = reasonMatch[1] as HandoffReason
+      rest = rest.slice(reasonMatch[0].length)
+      continue
+    }
+    const workIdMatch = HANDOFF_WORK_ID_ARG_RE.exec(rest)
+    if (workIdMatch) {
+      workId = workIdMatch[1]
+      rest = rest.slice(workIdMatch[0].length)
+      continue
+    }
+    break
+  }
+  const focus = rest.trim() || DEFAULT_HANDOFF_FOCUS
+  return workId === undefined ? { reason, focus } : { reason, workId, focus }
+}
+
 export async function runHandoff(
   pi: ExtensionAPI,
   ctx: ExtensionCommandContext,
   focus: string,
   reason: HandoffReason = "voluntary",
+  workId?: string,
 ): Promise<void> {
   if (!ctx.model) {
     ctx.ui.notify("No model selected.", "error")
@@ -928,7 +964,7 @@ export async function runHandoff(
   // and every downstream path byte-identical to the pre-workid behavior.
   let workIdPlan: WorkIdPlan | undefined
   if (isWorkIdModeEnabled()) {
-    workIdPlan = await planWorkIdHandoff({ parentSession, focus })
+    workIdPlan = await planWorkIdHandoff({ parentSession, focus, workId })
   }
   const fallbackBaseName = () => resolveHandoffBaseName(pi, ctx, messages, focus)
 
@@ -1062,13 +1098,9 @@ export default function (pi: ExtensionAPI): void {
   pi.registerCommand(HANDOFF_BRIDGE_COMMAND, {
     description: "Internal handoff bridge; use the -handoff marker instead.",
     handler: async (args, ctx) => {
-      const reasonMatch = HANDOFF_REASON_ARG_RE.exec(args)
-      const reason = (reasonMatch?.[1] as HandoffReason | undefined) ?? "voluntary"
-      const focus = (
-        reasonMatch ? args.slice(reasonMatch[0].length) : args
-      ).trim() || DEFAULT_HANDOFF_FOCUS
+      const { reason, workId, focus } = parseHandoffArgs(args)
       try {
-        await runHandoff(pi, ctx, focus, reason)
+        await runHandoff(pi, ctx, focus, reason, workId)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         console.error("Handoff session failed:", error)
