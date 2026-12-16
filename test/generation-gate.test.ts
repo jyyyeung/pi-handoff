@@ -26,6 +26,7 @@ interface GateModule {
     parentSession: string | undefined
     reason: "budget" | "voluntary"
     inflightRunsSection?: string
+    degraded?: boolean
   }) => string
   buildFallbackBody: (reason: string) => string
   buildRecallBlock: (parentSession: string | undefined) => string
@@ -129,6 +130,44 @@ function forceInProcessBackend(t: { after: (fn: () => void) => void }): void {
     }
   })
 }
+
+/** Text between a `## ` heading and the next `## ` heading (or the end). */
+function section(document: string, heading: string): string {
+  const start = document.indexOf(`${heading}\n`)
+  assert.notEqual(start, -1, `${heading} section missing`)
+  const rest = document.slice(start + heading.length + 1)
+  const end = rest.search(/^## /m)
+  return end === -1 ? rest : rest.slice(0, end)
+}
+
+function countOccurrences(text: string, needle: string): number {
+  let count = 0
+  for (
+    let at = text.indexOf(needle);
+    at !== -1;
+    at = text.indexOf(needle, at + needle.length)
+  ) {
+    count += 1
+  }
+  return count
+}
+
+// Single-body invariant for degraded generations. The production defect:
+// a multi-paragraph predecessor brief passed as the `-handoff` focus was
+// printed in the `# Handoff:` block AND again under `## Next session focus`,
+// so every failed generation handed the successor the same 1.5K-17K chars
+// twice before a 14-line skeleton.
+const BRIEF_MARKER = "remap fallback lands before the slot materializer"
+const DEGRADED_BRIEF = [
+  "Finish issue #535 — persist the old→new credential id remap so old-format results ZIPs resolve against imported projects.",
+  "",
+  "STATE: Option A approved by owner in-session (imported_from_id column on Credential).",
+  "",
+  `DONE: core 95b3cbf — importedFromId field on Credential. ${BRIEF_MARKER}.`,
+  "",
+  "REMAINING: previewImportCredentialNotices still rejects old-format dirs against imported projects.",
+].join("\n")
+const DEGRADED_SKELETON_MAX_LINES = 40
 
 async function loadRunHandoff() {
   const mod = (await jiti.import(join(root, "src", "index.ts"))) as {
@@ -257,6 +296,50 @@ test("buildFallbackBody: degraded banner states the stop reason; Next steps only
   )
 })
 
+test("buildDocumentWithMetadata: degraded prints the focus brief once and points Next session focus at it", async () => {
+  const { buildDocumentWithMetadata, buildFallbackBody } = await loadGateModule()
+  const metadata = {
+    focus: DEGRADED_BRIEF,
+    handoffSkillPath: "(built in: pi-handoff default handoff policy)",
+    parentSession: undefined,
+    reason: "budget" as const,
+  }
+
+  const degraded = buildDocumentWithMetadata({
+    ...metadata,
+    generated: buildFallbackBody("error"),
+    degraded: true,
+  })
+  assert.ok(
+    degraded.startsWith(`# Handoff: ${DEGRADED_BRIEF}\n`),
+    "the brief is the # Handoff: block",
+  )
+  assert.equal(countOccurrences(degraded, DEGRADED_BRIEF), 1, "brief exactly once")
+  assert.equal(
+    countOccurrences(degraded, BRIEF_MARKER),
+    1,
+    "no paragraph of the brief is repeated",
+  )
+  const focusSection = section(degraded, "## Next session focus")
+  assert.ok(
+    !focusSection.includes(BRIEF_MARKER),
+    "Next session focus does not restate the brief",
+  )
+  assert.match(focusSection, /`# Handoff:` block/, "it points at the brief instead")
+  assert.ok(
+    !section(degraded, "## Next steps").includes(BRIEF_MARKER),
+    "Next steps do not restate the brief",
+  )
+
+  // Healthy documents are untouched: the section still carries the focus.
+  const healthy = buildDocumentWithMetadata({
+    ...metadata,
+    generated: "Generated handoff body.",
+  })
+  assert.equal(countOccurrences(healthy, DEGRADED_BRIEF), 2)
+  assert.equal(section(healthy, "## Next session focus").trim(), DEGRADED_BRIEF)
+})
+
 test("runHandoff: degraded generation (empty body, non-stop reason) writes the fallback skeleton with the Recall block", async (t) => {
   t.after(clearWorkIdEnv)
   clearWorkIdEnv()
@@ -292,6 +375,65 @@ test("runHandoff: degraded generation (empty body, non-stop reason) writes the f
   )
 })
 
+test("runHandoff: degraded generation (error stop reason) writes the brief exactly once and a skeleton of at most 40 lines", async (t) => {
+  t.after(clearWorkIdEnv)
+  clearWorkIdEnv()
+  forceInProcessBackend(t)
+  const runHandoff = await loadRunHandoff()
+
+  const cwd = await mkdtemp(join(tmpdir(), "pi-handoff-degraded-once-"))
+  const parentSessionFile = join(cwd, "parent.jsonl")
+  const partialGeneration = "partial claim from the failed generation"
+  const { ctx, pi, recorded } = makeHarness({
+    cwd,
+    parentSessionFile,
+    // A provider error: whatever text the model emitted before failing comes
+    // back with stop reason `error`, so the gate degrades both passes.
+    outcome: {
+      text: `## State\n\n${partialGeneration}`,
+      stopReason: "error",
+      conversationChars: 150_000,
+    },
+  })
+  await runHandoff(pi, ctx, DEGRADED_BRIEF, "voluntary")
+
+  const handoffPath = /Continue from this handoff:\n\n(\S+)/.exec(
+    recorded.prompt!,
+  )![1]!
+  const document = await readFile(handoffPath, "utf8")
+
+  // The brief is the only synthesized content, and it appears exactly once.
+  assert.equal(countOccurrences(document, DEGRADED_BRIEF), 1, "brief exactly once")
+  assert.equal(
+    countOccurrences(document, BRIEF_MARKER),
+    1,
+    "no paragraph of the brief is repeated",
+  )
+  assert.ok(
+    !document.includes(partialGeneration),
+    "the failed generation's text is not re-printed",
+  )
+  assert.ok(
+    !section(document, "## Next session focus").includes(BRIEF_MARKER),
+    "Next session focus does not restate the brief",
+  )
+
+  // The skeleton follows it: once, bounded, and mechanical.
+  assert.equal(countOccurrences(document, "## GENERATION DEGRADED"), 1, "banner exactly once")
+  assert.ok(document.includes("stop reason: error"), "banner states why generation failed")
+  const bannerAt = document.indexOf("## GENERATION DEGRADED")
+  assert.ok(document.indexOf(DEGRADED_BRIEF) < bannerAt, "skeleton is appended after the brief")
+  const skeleton = document.slice(bannerAt)
+  assert.ok(
+    skeleton.trimEnd().split("\n").length <= DEGRADED_SKELETON_MAX_LINES,
+    `skeleton is at most ${DEGRADED_SKELETON_MAX_LINES} lines`,
+  )
+  assert.ok(
+    !section(skeleton, "## Next steps").includes(BRIEF_MARKER),
+    "Next steps do not restate the brief",
+  )
+})
+
 test("runHandoff: healthy generation writes the body plus the Recall block, no banner", async (t) => {
   t.after(clearWorkIdEnv)
   clearWorkIdEnv()
@@ -318,6 +460,12 @@ test("runHandoff: healthy generation writes the body plus the Recall block, no b
   assert.ok(document.includes("Shipped the checkout guard."))
   assert.ok(document.includes("## Recall"))
   assert.ok(!document.includes("## GENERATION DEGRADED"))
+  // Healthy documents keep restating the focus under Next session focus:
+  // the single-body change is scoped to degraded generations only.
+  assert.ok(
+    document.includes("## Next session focus\n\nShip the checkout fix"),
+    "healthy document unchanged",
+  )
 })
 
 test("runHandoff: size invariant — large conversation with a tiny body degrades to the fallback skeleton", async (t) => {

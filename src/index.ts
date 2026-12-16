@@ -629,6 +629,15 @@ export function buildRecallBlock(parentSession: string | undefined): string {
   ].join("\n")
 }
 
+/**
+ * `## Next session focus` body on a degraded generation: points at the brief
+ * the `# Handoff:` block carries, and never repeats it. Also lands in the
+ * work-id seed prompt via extractNextSessionFocus, so it must read as a
+ * pointer there too.
+ */
+const DEGRADED_NEXT_SESSION_FOCUS =
+  "The predecessor's brief is the `# Handoff:` block at the top of this document; generation failed, so it is not repeated here."
+
 export function buildDocumentWithMetadata(options: {
   generated: string
   focus: string
@@ -636,6 +645,13 @@ export function buildDocumentWithMetadata(options: {
   parentSession: string | undefined
   reason: HandoffReason
   inflightRunsSection?: string
+  /**
+   * Degraded generation: `generated` is the mechanical skeleton and the focus
+   * brief is the only synthesized content in the document. The `# Handoff:`
+   * block carries it once; `## Next session focus` points at that block
+   * instead of printing the brief a second time.
+   */
+  degraded?: boolean
 }): string {
   const previousSession = options.parentSession
     ? [
@@ -656,7 +672,7 @@ export function buildDocumentWithMetadata(options: {
     "",
     "## Next session focus",
     "",
-    options.focus,
+    options.degraded ? DEGRADED_NEXT_SESSION_FOCUS : options.focus,
     "",
     previousSession,
     "",
@@ -952,13 +968,12 @@ export async function runHandoff(
     ctx.ui.notify("Handoff session cancelled.", "warning")
     return
   }
-  const generated = isDegradedGeneration(
+  const degraded = isDegradedGeneration(
     outcome.text,
     outcome.stopReason,
     outcome.conversationChars,
   )
-    ? buildFallbackBody(outcome.stopReason)
-    : outcome.text
+  const generated = degraded ? buildFallbackBody(outcome.stopReason) : outcome.text
 
   // Mode-on work-id plan (PI_WORKID_MODE). Unset mode keeps this block inert
   // and every downstream path byte-identical to the pre-workid behavior.
@@ -1006,6 +1021,7 @@ export async function runHandoff(
     parentSession,
     reason,
     inflightRunsSection,
+    degraded,
   })
   await writeFile(handoffPath, document, "utf8")
   const nextSessionFocus = extractNextSessionFocus(document) ?? focus
